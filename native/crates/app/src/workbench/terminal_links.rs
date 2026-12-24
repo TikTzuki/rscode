@@ -139,27 +139,45 @@ impl Workbench {
         };
         if uri.scheme == "file" {
             let local = Uri { authority: if uri.authority == "localhost" { String::new() } else { uri.authority.clone() }, ..uri };
-            let path = PathBuf::from(local.fs_path());
-            if files::unc::is_unc_access_allowed(&path) {
-                if path.is_file() {
-                    let (line, column) = get_link_suffix(&text).map_or((None, None), |suffix| (suffix.row, suffix.col));
-                    return self.open_terminal_file_link(path, line, column, window, cx);
-                }
-                if path.is_dir() {
-                    if self.workspace().is_some_and(|workspace| workspace.folders.iter().any(|folder| folder.holds_file(&path))) {
-                        self.execute_command("workbench.view.explorer", Vec::new(), window, cx);
-                        self.select_explorer_item(&path, window, cx);
-                    } else {
-                        self.execute_command("vscode.openFolder", vec![local.to_json(), json!({ "forceNewWindow": true })], window, cx);
-                    }
-                    return;
-                }
-            }
-            self.notify_warning(format!("Unable to open '{}'", path.display()));
-            return cx.notify();
+            return self.open_osc_file_link(text, local, window, cx);
         }
         let options = OpenOptions { open_external: true, contributed_openers: ContributedOpeners::Any, ..OpenOptions::default() };
         drop(self.open_link(Target::Text(text), options, window, cx));
+    }
+
+    /// terminalLinkOpeners.ts `_openFileSchemeLink`: the `stat` waits off the main thread, as a stalled mount can hold it.
+    fn open_osc_file_link(&mut self, text: String, local: Uri, window: &mut Window, cx: &mut Context<Self>) {
+        let path = PathBuf::from(local.fs_path());
+        let stat = files::unc::is_unc_access_allowed(&path).then(|| {
+            let path = path.clone();
+            cx.background_executor().spawn(async move { std::fs::metadata(path).ok() })
+        });
+        cx.spawn_in(window, async move |workbench, cx| {
+            let stat = match stat {
+                Some(stat) => stat.await,
+                None => None,
+            };
+            let _ = workbench.update_in(cx, |workbench, window, cx| match stat {
+                Some(stat) if stat.is_file() => {
+                    let (line, column) = get_link_suffix(&text).map_or((None, None), |suffix| (suffix.row, suffix.col));
+                    workbench.open_terminal_file_link(path, line, column, window, cx);
+                }
+                Some(stat) if stat.is_dir() => {
+                    if workbench.workspace().is_some_and(|workspace| workspace.folders.iter().any(|folder| folder.holds_file(&path))) {
+                        workbench.execute_command("workbench.view.explorer", Vec::new(), window, cx);
+                        workbench.select_explorer_item(&path, window, cx);
+                    } else {
+                        workbench.execute_command("vscode.openFolder", vec![local.to_json(), json!({ "forceNewWindow": true })], window, cx);
+                    }
+                }
+                _ => {
+                    let message = crate::nls::localize_args("vs/workbench/browser/parts/editor/editorPanes#editorOpenErrorDialog", "Unable to open '{0}'", &[&path.display().to_string()]);
+                    workbench.notify_warning(message);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The link at a viewport row and column.
@@ -237,20 +255,24 @@ impl Workbench {
         .detach();
     }
 
-    /// `clearActiveLinkHover` on xterm's `onScroll` and `onRender`: the hover names a target the screen does not show, so
-    /// it goes once the pointer's cell has another one.
+    /// `clearActiveLinkHover` on xterm's `onScroll` and `onRender`: the hover goes once the screen shows its link in
+    /// other cells or not at all. Upstream drops it on every render of its rows, which a program that redraws an
+    /// unchanged link would repeat all the time.
     pub(super) fn drop_stale_osc_link(&mut self, id: u32, cx: &mut Context<Self>) {
-        let Some(HoveredLink { link: TerminalLink::Osc(uri), .. }) = self.terminal_view.hovered_link.as_ref().filter(|link| link.id == id) else { return };
-        let current = self.terminal_view.extension_links.pointer.filter(|pointer| pointer.0 == id).and_then(|(_, row, column)| {
-            let term = &self.terminal_view.instance(id)?.term;
-            let inside = (0..term.screen_lines() as i32).contains(&row) && column < term.columns();
-            inside.then(|| term.hyperlink(Point::new(Line(row - term.display_offset() as i32), Column(column))))?
-        });
-        if current.as_ref() != Some(uri) {
-            self.terminal_view.hovered_link = None;
-            self.leave_terminal_link_hover(cx);
-            cx.notify();
+        let Some(HoveredLink { cells, link: TerminalLink::Osc(uri), .. }) = self.terminal_view.hovered_link.as_ref().filter(|link| link.id == id) else { return };
+        let Some(term) = self.terminal_view.instance(id).map(|instance| &instance.term) else { return };
+        let (offset, hover_offset) = (term.display_offset() as i32, self.terminal_view.hovered_link_offset);
+        let current = self.terminal_view.extension_links.pointer.filter(|&(pointer, row, _)| pointer == id && (0..term.screen_lines() as i32).contains(&row)).and_then(|(_, row, column)| osc_link_at(term, row - offset, column));
+        // Output under a view scrolled up gives the cells another line, and leaves them where they are on the screen.
+        let in_place = current.filter(|(target, now)| target == uri && now.iter().map(|cell| (cell.0 + offset, cell.1)).eq(cells.iter().map(|cell| (cell.0 + hover_offset, cell.1))));
+        if let Some((_, now)) = in_place {
+            self.terminal_view.hovered_link_offset = offset;
+            self.terminal_view.hovered_link.as_mut().expect("checked above").cells = now;
+            return;
         }
+        self.terminal_view.hovered_link = None;
+        self.dispose_terminal_link_hover(cx);
+        cx.notify();
     }
 
     fn show_terminal_link_hover(&mut self, id: u32, row: i32, column: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -269,6 +291,7 @@ impl Workbench {
         let Some(instance) = self.terminal_view.instance(id) else { return };
         let origin = grid::grid_origin(pane, instance);
         let offset = instance.term.display_offset() as i32;
+        self.terminal_view.hovered_link_offset = offset;
         let cell = |(line, column): (i32, usize)| point(origin.x + px(column as f32 * metrics.cell_width), origin.y + px((line + offset) as f32 * metrics.cell_height));
         let top_left = cell(if first.0 == last.0 { first } else { (first.0, 0) });
         let bottom_right = cell((last.0, last.1 + 1)) + point(px(0.), px(metrics.cell_height));
@@ -1053,6 +1076,94 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The hover anchors on the painted pane.
+    fn paint_pane(workbench: &mut Workbench, id: u32) {
+        workbench.terminal_view.pane_bounds.insert(id, Bounds::new(point(px(0.), px(0.)), size(px(400.), px(200.))));
+        let (bold_weight, normal_weight) = (gpui::FontWeight::BOLD, gpui::FontWeight::NORMAL);
+        workbench.terminal_view.metrics = Some(grid::CellMetrics { family: "Menlo".into(), fallbacks: None, font_size: 12., bold_weight, normal_weight, line_height: 1., letter_spacing: 0., cell_width: 7., dom_cell_width: 7.2, cell_height: 16., descent: 3.3, scale: 2. });
+    }
+
+    /// The hovered link's cells, and whether a hover shows.
+    fn hovered_cells(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> (Option<Vec<(i32, usize)>>, bool) {
+        workbench.read_with(cx, |workbench, _| (workbench.terminal_view.hovered_link.clone().map(|hovered| hovered.cells), workbench.hovers.is_shown()))
+    }
+
+    /// terminalLinkManager.ts `clearActiveLinkHover` disposes the hover: neither Alt nor the delay of a pointer that left keeps it.
+    #[gpui::test]
+    fn a_stale_osc_8_hover_goes_at_once_even_when_alt_locks_it(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-locked-{}", std::process::id()));
+        let (workbench, id, cx) = workbench_with_output(&dir, &osc("https://example.com/a", "docs"), cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            paint_pane(workbench, id);
+            workbench.terminal_link_hover(id, 0, 1, Modifiers::default(), window, cx);
+            workbench.hover_modifiers_changed(true, cx);
+        });
+        assert!(hovered_cells(&workbench, cx).1);
+        workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, format!("\x1b[H{}", osc("https://example.com/b", "docs")).as_bytes(), window, cx));
+        assert_eq!(hovered_cells(&workbench, cx), (None, false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The hover points at the link's cells: it goes when they change or move under one target, and stays when output
+    /// only gives them another line number.
+    #[gpui::test]
+    fn an_osc_8_hover_follows_the_cells_of_its_link(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-cells-{}", std::process::id()));
+        let target = "https://example.com/a";
+        let (workbench, id, cx) = workbench_with_output(&dir, &osc(target, "docs"), cx);
+        let hover = |row: i32, cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| {
+                paint_pane(workbench, id);
+                workbench.terminal_link_hover(id, row, 1, Modifiers::default(), window, cx);
+            });
+            assert!(hovered_cells(&workbench, cx).1);
+        };
+        let output = |text: &str, cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, text.as_bytes(), window, cx));
+        hover(0, cx);
+        output(&format!("\x1b[H{}", osc(target, "longer docs")), cx);
+        assert_eq!(hovered_cells(&workbench, cx), (None, false), "a longer link");
+
+        let (rows, columns) = workbench.read_with(cx, |workbench, _| {
+            let term = &workbench.terminal_view.instance(id).unwrap().term;
+            (term.screen_lines(), term.columns())
+        });
+        output(&format!("\x1b[2J\x1b[H{}\r\n{}", osc(target, "docs"), "x\r\n".repeat(rows)), cx);
+        let top = workbench.update_in(cx, |workbench, _, _| {
+            let term = &mut workbench.terminal_view.instance_mut(id).unwrap().term;
+            term.scroll_display(ghostty_vt::Scroll::Delta(2));
+            (0..rows as i32).find(|row| term.hyperlink(Point::new(Line(row - term.display_offset() as i32), Column(1))).is_some()).expect("the link on the screen")
+        });
+        hover(top, cx);
+        let before = hovered_cells(&workbench, cx);
+        output("more\r\n", cx);
+        let after = hovered_cells(&workbench, cx);
+        assert!(before.1 && after.1, "the link did not move on the screen");
+        assert_eq!(after.0.unwrap()[0].0, before.0.unwrap()[0].0 - 1, "the underline follows the line");
+
+        output(&format!("\x1b[2J\x1b[H{}", osc(target, &"a".repeat(columns * 3))), cx);
+        workbench.update_in(cx, |workbench, _, _| workbench.terminal_view.instance_mut(id).unwrap().term.scroll_display(ghostty_vt::Scroll::Bottom));
+        hover(1, cx);
+        workbench.update_in(cx, |workbench, _, cx| {
+            workbench.terminal_view.instance_mut(id).unwrap().term.scroll_display(ghostty_vt::Scroll::Delta(1));
+            workbench.drop_stale_osc_link(id, cx);
+        });
+        assert_eq!(hovered_cells(&workbench, cx), (None, false), "the link moved down a row");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// terminalLinkOpeners.ts `_openFileSchemeLink` awaits `stat`: a stalled mount does not hold the window.
+    #[gpui::test]
+    fn an_osc_8_file_link_reads_the_disk_off_the_main_thread(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-stat-{}", std::process::id()));
+        let (workbench, id, cx) = workbench_with_output(&dir, &osc("file:///missing/file.txt", "a"), cx);
+        let warnings = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.len());
+        assert!(workbench.update_in(cx, |workbench, window, cx| workbench.open_terminal_link(id, 0, 0, window, cx)));
+        assert_eq!(warnings(cx), 0, "the click does not wait for the disk");
+        cx.run_until_parked();
+        assert_eq!(warnings(cx), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The system opener starts applications, so a `file` target it would get only warns; `localhost` is this machine.
     #[gpui::test]
     fn an_osc_8_file_link_never_reaches_the_system(cx: &mut gpui::TestAppContext) {
@@ -1126,10 +1237,7 @@ mod tests {
         let id = workbench.update_in(cx, |workbench, window, cx| {
             let launch = crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
             let id = workbench.add_terminal(launch, None, window, cx);
-            // The hover anchors on the painted pane.
-            workbench.terminal_view.pane_bounds.insert(id, Bounds::new(point(px(0.), px(0.)), size(px(400.), px(200.))));
-            let (bold_weight, normal_weight) = (gpui::FontWeight::BOLD, gpui::FontWeight::NORMAL);
-            workbench.terminal_view.metrics = Some(grid::CellMetrics { family: "Menlo".into(), fallbacks: None, font_size: 12., bold_weight, normal_weight, line_height: 1., letter_spacing: 0., cell_width: 7., dom_cell_width: 7.2, cell_height: 16., descent: 3.3, scale: 2. });
+            paint_pane(workbench, id);
             workbench.terminal_data(id, "go \u{1F980} run:task now".as_bytes(), window, cx);
             let start = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTerminalService", method: "$startLinkProvider".into(), args: Vec::new() };
             drop(workbench.handle_terminal_request(start, window, cx));

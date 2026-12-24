@@ -952,10 +952,22 @@ impl Workbench {
         self.open_notification_link(href, window, cx);
     }
 
-    /// terminalLinkManager.ts `clearActiveLinkHover`: the terminal link's hover hides, another target's stays.
-    pub(super) fn leave_terminal_link_hover(&mut self, cx: &mut Context<Self>) {
-        if self.hovers.target.as_ref().is_some_and(|target| matches!(&target.id, ElementId::NamedInteger(name, _) if name == super::terminal_links::TERMINAL_LINK_HOVER)) {
-            self.leave_hover_target(cx);
+    /// terminalLinkManager.ts `clearActiveLinkHover`: the terminal link's hover goes at once, even one Alt locks or the
+    /// pointer is in; another target's stays.
+    pub(super) fn dispose_terminal_link_hover(&mut self, cx: &mut Context<Self>) {
+        let of_terminal = |target: &HoverTarget| matches!(&target.id, ElementId::NamedInteger(name, _) if name == super::terminal_links::TERMINAL_LINK_HOVER);
+        if self.hovers.target.as_ref().is_some_and(of_terminal) {
+            self.hovers.target = None;
+            self.hovers.pending = None;
+            self.hovers.dismissed = false;
+        }
+        if self.hovers.shown.as_ref().is_some_and(|shown| of_terminal(&shown.target)) {
+            self.hovers.shown = None;
+            self.hovers.hiding = None;
+            self.hovers.locked = false;
+            self.hovers.mouse_in_hover = false;
+            self.hovers.last_hide = Some(cx.background_executor().now());
+            cx.notify();
         }
     }
 

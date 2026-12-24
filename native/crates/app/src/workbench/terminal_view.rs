@@ -149,6 +149,8 @@ pub struct TerminalView {
     pub(super) quick_fixes: super::terminal_quick_fix::TerminalQuickFixes,
     /// The link under the pointer and whether the link modifier is down.
     pub(super) hovered_link: Option<super::terminal_links::HoveredLink>,
+    /// The display offset the hovered link's cells were read at.
+    pub(super) hovered_link_offset: i32,
     /// The link whose hover shows: a click on the hover's link activates it (terminalLinkManager.ts `_showHover`).
     pub(super) link_in_hover: Option<super::terminal_links::TerminalLink>,
     pub(super) link_modifier: bool,
@@ -303,6 +305,7 @@ impl TerminalView {
             sync_output_timers: HashMap::new(),
             quick_fixes: Default::default(),
             hovered_link: None,
+            hovered_link_offset: 0,
             link_in_hover: None,
             link_modifier: false,
             extension_links: Default::default(),
