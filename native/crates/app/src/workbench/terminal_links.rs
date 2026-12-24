@@ -97,15 +97,17 @@ impl Workbench {
     /// terminalLinkManager.ts `linkHandler.activate`: a scheme outside `terminal.integrated.allowedLinkSchemes` asks
     /// first, because the text on the screen does not show it.
     fn activate_osc_link(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((scheme, _)) = uri.split_once(':') else {
+        let Some((scheme, rest)) = uri.split_once(':') else {
             eprintln!("[terminal] could not find scheme in link {uri:?}");
             return;
         };
+        // The checks here and in the opener compare lowercase schemes; the system opener takes any case.
+        let scheme = scheme.to_ascii_lowercase();
+        let uri = format!("{scheme}:{rest}");
         let allowed = self.setting(ALLOWED_LINK_SCHEMES).as_array().cloned().unwrap_or_default();
-        if allowed.iter().any(|allowed| allowed == scheme) {
+        if allowed.iter().any(|allowed| *allowed == scheme) {
             return self.open_osc_link(uri, window, cx);
         }
-        let scheme = scheme.to_owned();
         let message = crate::nls::localize_args("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#scheme", "Opening URIs can be insecure, do you want to allow opening links with the scheme {0}?", &[&scheme]);
         let allow = crate::nls::localize_args("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#allow", "Allow {0}", &[&scheme]);
         let answer = self.prompt_notification(Severity::Warning, message, &[&allow]);
@@ -1065,6 +1067,23 @@ mod tests {
         assert!(click(&workbench, id, 2, cx));
         assert!(workbench.update(cx, |workbench, _| workbench.editors.active_mut().is_some()));
         assert_eq!(cx.opened_url(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A scheme has no case (RFC 3986 3.1): in capitals it gets the checks of the same scheme, not the system opener.
+    #[gpui::test]
+    fn an_osc_8_scheme_in_capitals_gets_the_same_checks(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-capitals-{}", std::process::id()));
+        let output = format!("{} {}", osc("FILE://other.example/missing.app", "a"), osc("HTTPS://example.com/A", "b"));
+        let (workbench, id, cx) = workbench_with_output(&dir, &output, cx);
+        let messages = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().map(|item| item.message.raw.clone()).collect::<Vec<_>>());
+        assert!(click(&workbench, id, 0, cx));
+        assert!(matches!(&messages(cx)[..], [message] if message.starts_with("Unable to open")), "{:?}", messages(cx));
+        assert!(click(&workbench, id, 2, cx));
+        assert_eq!((messages(cx).len(), cx.opened_url()), (1, None), "the trusted domains prompt holds it back");
+        workbench.read_with(cx, |workbench, _| workbench.application_storage.lock().unwrap().set(crate::trusted_domains::STORAGE_KEY, json!(["https://example.com"]).to_string()));
+        assert!(click(&workbench, id, 2, cx));
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/A"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
