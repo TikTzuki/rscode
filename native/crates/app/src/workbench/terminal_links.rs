@@ -3,16 +3,19 @@
 //! terminalLocalLinkDetector.ts. Links are read from the whole wrapped line; the hovered link is underlined while
 //! the modifier is down and shows terminalLinkManager.ts's hover ("Follow link (cmd + click)"). Links of
 //! `window.registerTerminalLinkProvider` come first: `_registerStandardLinkProviders` registers them before the
-//! builtin detectors, and xterm takes the first provider's link at the pointer.
+//! builtin detectors, and xterm takes the first provider's link at the pointer. An OSC 8 link comes before them all:
+//! xterm registers its `OscLinkProvider` when the terminal is made.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use ghostty_vt::{Column, Flags, Line};
+use config::uri::Uri;
+use ghostty_vt::{Column, Flags, Line, Point};
 use gpui::{Bounds, Context, Modifiers, Window, point, px, size};
 use serde_json::{Value, json};
 
 use super::Workbench;
 use super::hover::{HoverContent, HoverOptions};
+use super::opener::{ContributedOpeners, OpenOptions, Target};
 use super::terminal_view::grid;
 use super::model_events::Cursor;
 use crate::editor::Reveal;
@@ -20,7 +23,8 @@ use crate::editor::marker_decorations::validate;
 use crate::editor::{Selection, VerticalReveal};
 use crate::keybindings::{OS, Os, ctrl_cmd};
 use crate::link_computer::compute_links;
-use crate::terminal::link_parsing::detect_links;
+use crate::notifications::Severity;
+use crate::terminal::link_parsing::{detect_links, get_link_suffix};
 use crate::workbench::editor_options::MULTI_CURSOR_MODIFIER;
 
 /// The element id name of a terminal link's hover.
@@ -30,6 +34,8 @@ pub(super) const TERMINAL_LINK_HOVER: &str = "terminal-link";
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum TerminalLink {
     Url(String),
+    /// The target of an OSC 8 link: any scheme, behind any text.
+    Osc(String),
     File { path: PathBuf, line: Option<u32>, column: Option<u32> },
     /// mainThreadTerminalService.ts `ExtensionTerminalLinkProvider`: activating calls `$activateLink`.
     Extension { instance: u32, id: u64, text: String, label: Option<String> },
@@ -37,6 +43,12 @@ pub(super) enum TerminalLink {
 
 /// terminalExternalLinkDetector.ts `maxLinkLength`: longer lines are not sent to the extensions.
 const MAX_EXTENSION_LINE_LENGTH: usize = 2000;
+
+/// The cells an OSC 8 link covers on each side of the pointer: a program can link a whole scrollback, and the walk
+/// runs on each mouse move.
+const MAX_OSC_LINK_CELLS: usize = 2048;
+
+const ALLOWED_LINK_SCHEMES: &str = "terminal.integrated.allowedLinkSchemes";
 
 /// `$startLinkProvider` and the links the host answered `$provideLinks` with.
 #[derive(Default)]
@@ -76,9 +88,76 @@ impl Workbench {
     pub(super) fn activate_terminal_link(&mut self, link: TerminalLink, window: &mut Window, cx: &mut Context<Self>) {
         match link {
             TerminalLink::Url(url) => cx.open_url(&url),
+            TerminalLink::Osc(uri) => self.activate_osc_link(uri, window, cx),
             TerminalLink::File { path, line, column } => self.open_terminal_file_link(path, line, column, window, cx),
             TerminalLink::Extension { instance, id, .. } => self.host.send("ExtHostTerminalService", "$activateLink", vec![json!(instance), json!(id)]),
         }
+    }
+
+    /// terminalLinkManager.ts `linkHandler.activate`: a scheme outside `terminal.integrated.allowedLinkSchemes` asks
+    /// first, because the text on the screen does not show it.
+    fn activate_osc_link(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((scheme, _)) = uri.split_once(':') else {
+            eprintln!("[terminal] could not find scheme in link {uri:?}");
+            return;
+        };
+        let allowed = self.setting(ALLOWED_LINK_SCHEMES).as_array().cloned().unwrap_or_default();
+        if allowed.iter().any(|allowed| allowed == scheme) {
+            return self.open_osc_link(uri, window, cx);
+        }
+        let scheme = scheme.to_owned();
+        let message = crate::nls::localize_args("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#scheme", "Opening URIs can be insecure, do you want to allow opening links with the scheme {0}?", &[&scheme]);
+        let allow = crate::nls::localize_args("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#allow", "Allow {0}", &[&scheme]);
+        let answer = self.prompt_notification(Severity::Warning, message, &[&allow]);
+        cx.notify();
+        cx.spawn_in(window, async move |workbench, cx| {
+            if answer.await != Ok(Ok(json!(0))) {
+                return;
+            }
+            let _ = workbench.update_in(cx, |workbench, window, cx| {
+                let mut allowed = workbench.setting(ALLOWED_LINK_SCHEMES).as_array().cloned().unwrap_or_default();
+                allowed.push(json!(scheme));
+                workbench.update_setting(ALLOWED_LINK_SCHEMES, Value::Array(allowed));
+                workbench.open_osc_link(uri, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// terminalLinkOpeners.ts `TerminalUrlLinkOpener.open`: a file or folder opens in the workbench, another scheme goes
+    /// to the opener service with its raw text. Upstream gives a `file` target it cannot read to the system, which
+    /// starts an application without a question; here it warns (port/notes.md "OSC 8 links").
+    fn open_osc_link(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let uri = match Uri::parse(&text) {
+            Ok(uri) => uri,
+            Err(error) => {
+                self.notify_error(error);
+                return cx.notify();
+            }
+        };
+        if uri.scheme == "file" {
+            let local = Uri { authority: if uri.authority == "localhost" { String::new() } else { uri.authority.clone() }, ..uri };
+            let path = PathBuf::from(local.fs_path());
+            if files::unc::is_unc_access_allowed(&path) {
+                if path.is_file() {
+                    let (line, column) = get_link_suffix(&text).map_or((None, None), |suffix| (suffix.row, suffix.col));
+                    return self.open_terminal_file_link(path, line, column, window, cx);
+                }
+                if path.is_dir() {
+                    if self.workspace().is_some_and(|workspace| workspace.folders.iter().any(|folder| folder.holds_file(&path))) {
+                        self.execute_command("workbench.view.explorer", Vec::new(), window, cx);
+                        self.select_explorer_item(&path, window, cx);
+                    } else {
+                        self.execute_command("vscode.openFolder", vec![local.to_json(), json!({ "forceNewWindow": true })], window, cx);
+                    }
+                    return;
+                }
+            }
+            self.notify_warning(format!("Unable to open '{}'", path.display()));
+            return cx.notify();
+        }
+        let options = OpenOptions { open_external: true, contributed_openers: ContributedOpeners::Any, ..OpenOptions::default() };
+        drop(self.open_link(Target::Text(text), options, window, cx));
     }
 
     /// The link at a viewport row and column.
@@ -88,6 +167,9 @@ impl Workbench {
             return None;
         }
         let line = row - instance.term.display_offset() as i32;
+        if let Some((uri, cells)) = osc_link_at(&instance.term, line, column) {
+            return Some(HoveredLink { id, cells, link: TerminalLink::Osc(uri) });
+        }
         let mut link_line = TerminalLinkLine::from_terminal(&instance.term, line);
         let pointer = BufferCellPosition { x: column + 1, y: line + 1 };
         match self.terminal_view.extension_links.lines.get(&id) {
@@ -153,9 +235,25 @@ impl Workbench {
         .detach();
     }
 
+    /// `clearActiveLinkHover` on xterm's `onScroll` and `onRender`: the hover names a target the screen does not show, so
+    /// it goes once the pointer's cell has another one.
+    pub(super) fn drop_stale_osc_link(&mut self, id: u32, cx: &mut Context<Self>) {
+        let Some(HoveredLink { link: TerminalLink::Osc(uri), .. }) = self.terminal_view.hovered_link.as_ref().filter(|link| link.id == id) else { return };
+        let current = self.terminal_view.extension_links.pointer.filter(|pointer| pointer.0 == id).and_then(|(_, row, column)| {
+            let term = &self.terminal_view.instance(id)?.term;
+            let inside = (0..term.screen_lines() as i32).contains(&row) && column < term.columns();
+            inside.then(|| term.hyperlink(Point::new(Line(row - term.display_offset() as i32), Column(column))))?
+        });
+        if current.as_ref() != Some(uri) {
+            self.terminal_view.hovered_link = None;
+            self.leave_terminal_link_hover(cx);
+            cx.notify();
+        }
+    }
+
     fn show_terminal_link_hover(&mut self, id: u32, row: i32, column: usize, window: &mut Window, cx: &mut Context<Self>) {
         let hovered = self.terminal_link_at(id, row, column);
-        if hovered.as_ref().map(|link| (&link.cells, link.id)) == self.terminal_view.hovered_link.as_ref().map(|link| (&link.cells, link.id)) {
+        if hovered == self.terminal_view.hovered_link {
             return;
         }
         self.terminal_view.hovered_link = hovered.clone();
@@ -176,7 +274,7 @@ impl Workbench {
         let markdown = self.terminal_link_hover_text(&hovered);
         // Trusted as upstream: the hover's link handler activates `link_in_hover` and never opens the href.
         self.terminal_view.link_in_hover = Some(hovered.link);
-        self.show_managed_hover((TERMINAL_LINK_HOVER, hovered.cells[0].0 as usize * 10_000 + hovered.cells[0].1), HoverContent::Markdown(serde_json::json!({ "value": markdown, "isTrusted": true })), HoverOptions::element(), bounds, window, cx);
+        self.show_managed_hover((TERMINAL_LINK_HOVER, (hovered.cells[0].0 as usize).wrapping_mul(10_000).wrapping_add(hovered.cells[0].1)), HoverContent::Markdown(serde_json::json!({ "value": markdown, "isTrusted": true })), HoverOptions::element(), bounds, window, cx);
     }
 
     /// `modifierDownCallback` and `modifierUpCallback`: the hovered link's underline follows the modifier.
@@ -207,10 +305,11 @@ impl Workbench {
         // untrusted: characters that could end the link and start another are percent-encoded.
         let (target, label) = match &hovered.link {
             TerminalLink::Url(url) => (url.clone(), None),
+            // `_getLinkHoverString(text, text)`: the label is the target, which the screen does not show.
+            TerminalLink::Osc(uri) => (link_target(uri), Some(escape_markdown(uri))),
             TerminalLink::File { path, .. } => (crate::editor_history::file_uri_string(path), None),
             TerminalLink::Extension { text, label, .. } => {
-                let target = if text.chars().any(char::is_whitespace) { crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#followLinkUrl"), "Link").into_owned() } else { text.clone() };
-                (target, label.as_deref().map(escape_markdown))
+                (link_target(text), label.as_deref().map(escape_markdown))
             }
         };
         let mut encoded = String::new();
@@ -477,16 +576,58 @@ fn provided_link_at(instance: u32, link_line: &mut TerminalLinkLine, links: &[Pr
     None
 }
 
-/// `MarkdownString.appendText`: the label shows as plain text.
+/// `_getLinkHoverString`: a target with a space in it is replaced whole.
+fn link_target(text: &str) -> String {
+    if text.chars().any(char::is_whitespace) { crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#followLinkUrl"), "Link").into_owned() } else { text.to_owned() }
+}
+
+/// `MarkdownString.appendText`: the label shows as plain text. `<` and `&` are escaped too: a tag or an entity in it
+/// would hide a part of the link's target.
 fn escape_markdown(text: &str) -> String {
     let mut escaped = String::new();
     for character in text.chars() {
-        if "\\`*_{}[]()#+-!~".contains(character) {
+        if character.is_whitespace() {
+            escaped.push_str("&nbsp;");
+            continue;
+        }
+        if "\\`*_{}[]()#+-!~<>&".contains(character) {
             escaped.push('\\');
         }
         escaped.push(character);
     }
     escaped
+}
+
+/// xterm.js OscLinkProvider.ts `provideLinks`: the OSC 8 link on the cell at `line` and `column`, and the cells around
+/// it with the same target, over the rows the line wraps on.
+// Ghostty's API has no link id, so two links with one target and no cell between them are one link here.
+fn osc_link_at(term: &ghostty_vt::Term, line: i32, column: usize) -> Option<(String, Vec<(i32, usize)>)> {
+    let columns = term.columns();
+    if column >= columns {
+        return None;
+    }
+    let uri = term.hyperlink(Point::new(Line(line), Column(column)))?;
+    let (top, bottom) = (-(term.history_size() as i32), term.screen_lines() as i32 - 1);
+    // The blank a wide character leaves at the end of a row when it wraps is no part of the link.
+    let is_wrap_spacer = |line: i32, column: usize| term.cell(Point::new(Line(line), Column(column))).flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
+    let before = |(line, column): (i32, usize)| match column {
+        0 if line > top && term.wraps(Line(line - 1)) => {
+            let last = columns - 1;
+            Some((line - 1, if last > 0 && is_wrap_spacer(line - 1, last) { last - 1 } else { last }))
+        }
+        0 => None,
+        _ => Some((line, column - 1)),
+    };
+    let after = |(line, column): (i32, usize)| match column + 1 {
+        next if next < columns && !is_wrap_spacer(line, next) => Some((line, next)),
+        _ if line < bottom && term.wraps(Line(line)) => Some((line + 1, 0)),
+        _ => None,
+    };
+    let in_link = |&(line, column): &(i32, usize)| term.hyperlink(Point::new(Line(line), Column(column))).as_ref() == Some(&uri);
+    let mut cells: Vec<_> = std::iter::successors(before((line, column)).filter(in_link), |&cell| before(cell).filter(in_link)).take(MAX_OSC_LINK_CELLS).collect();
+    cells.reverse();
+    cells.extend(std::iter::successors(Some((line, column)), |&cell| after(cell).filter(in_link)).take(MAX_OSC_LINK_CELLS));
+    Some((uri, cells))
 }
 
 /// The link covering `pointer` and its buffer range: a URL first (the URI detector runs before the local one), then
@@ -747,6 +888,211 @@ mod tests {
         let (link, buffer_range) = link_at(&mut line, BufferCellPosition { x: 10, y: 1 }, Path::new("/"), None).unwrap();
         assert_eq!(link, TerminalLink::Url("http://go.microsoft.com/fwlink/?LinkId=761051".into()));
         assert_eq!(buffer_range, buf_range((10, 1), (54, 1)));
+    }
+
+    fn osc(uri: &str, text: &str) -> String {
+        format!("\x1b]8;;{uri}\x07{text}\x1b]8;;\x07")
+    }
+
+    /// xterm.js OscLinkProvider.test.ts, the terminal 5 columns wide.
+    #[test]
+    fn osc_link_provider_cases() {
+        let (first, second) = ("https://example.com/1", "https://example.com/2");
+        let ends = |output: String, line, column| {
+            let mut term = ghostty_vt::Term::new(5, 5, ghostty_vt::Config::default());
+            term.advance(output.as_bytes());
+            let (uri, cells) = osc_link_at(&term, line, column).expect("a link");
+            (uri, cells[0], *cells.last().unwrap())
+        };
+        // expands a wrapped link range backward to the previous line
+        assert_eq!(ends(format!("aa{}x", osc(first, "bbbcccc")), 1, 0), (first.into(), (0, 2), (1, 3)));
+        // expands a wrapped link range forward when a link ends at line boundary
+        assert_eq!(ends(format!("{}ccc", osc(first, "aaaaabb")), 0, 0), (first.into(), (0, 0), (1, 1)));
+        // does not merge wrapped links with different url ids
+        assert_eq!(ends(format!("{}{}cc", osc(first, "aaaaa"), osc(second, "bbb")), 0, 0), (first.into(), (0, 0), (0, 4)));
+    }
+
+    /// A link stops at another link, has both cells of a wide character and is found from each of its cells.
+    #[test]
+    fn an_osc_8_link_covers_its_cells_over_wrapped_rows() {
+        let (first, second) = ("https://example.com/1", "https://example.com/2");
+        let mut term = ghostty_vt::Term::new(5, 4, ghostty_vt::Config::default());
+        // Rows: "a!6bc", "de 界", "x".
+        term.advance(format!("a{}{} {}x", osc(first, "!6"), osc(second, "bcde"), osc(first, "界")).as_bytes());
+        let link = |line, column| osc_link_at(&term, line, column);
+        assert_eq!(link(0, 0), None);
+        for column in [1, 2] {
+            assert_eq!(link(0, column), Some((first.into(), vec![(0, 1), (0, 2)])));
+        }
+        for (line, column) in [(0, 3), (0, 4), (1, 0), (1, 1)] {
+            assert_eq!(link(line, column), Some((second.into(), vec![(0, 3), (0, 4), (1, 0), (1, 1)])));
+        }
+        assert_eq!(link(1, 2), None);
+        for column in [3, 4] {
+            assert_eq!(link(1, column), Some((first.into(), vec![(1, 3), (1, 4)])));
+        }
+        assert_eq!((link(2, 0), link(0, 5)), (None, None));
+    }
+
+    #[test]
+    fn the_hover_label_shows_every_character_of_the_target() {
+        for uri in ["https://good.example<a b=\"@evil.example/\">", "https://good.example<?x?>@evil.example", "https://good.example&sol;@evil.example", "https://good.example/a_b*c*~d~`e`"] {
+            let hover = json!({ "value": format!("[{}](https://example.com)", escape_markdown(uri)), "isTrusted": true });
+            let shown = crate::markdown::plain_text(&crate::markdown::parse(&crate::markdown::MarkdownString::from_value(&hover)));
+            assert_eq!(shown.replace('\u{a0}', " "), uri);
+        }
+    }
+
+    #[test]
+    fn a_link_over_the_whole_scrollback_is_cut() {
+        let mut term = ghostty_vt::Term::new(80, 24, ghostty_vt::Config::default());
+        term.advance(osc("https://example.com", &"a".repeat(80 * 500)).as_bytes());
+        let (_, cells) = osc_link_at(&term, -100, 0).unwrap();
+        assert_eq!(cells.len(), 2 * MAX_OSC_LINK_CELLS);
+    }
+
+    /// A wide character that does not fit leaves a blank at the end of the row: the link goes on past it.
+    #[test]
+    fn an_osc_8_link_skips_the_blank_before_a_wrapped_wide_character() {
+        let mut term = ghostty_vt::Term::new(5, 4, ghostty_vt::Config::default());
+        term.advance(osc("https://example.com", "abcd界").as_bytes());
+        let cells = vec![(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1)];
+        for (line, column) in [(0, 0), (1, 1)] {
+            assert_eq!(osc_link_at(&term, line, column), Some(("https://example.com".into(), cells.clone())));
+        }
+    }
+
+    /// A workbench with settings in `dir` and a terminal that shows `output`.
+    fn workbench_with_output<'a>(dir: &Path, output: &str, cx: &'a mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, u32, &'a mut gpui::VisualTestContext) {
+        let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        std::fs::create_dir_all(dir.join("User")).unwrap();
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+        let host = crate::host_sync::HostSync::new(std::sync::mpsc::channel().0);
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, host, cx));
+        let id = workbench.update_in(cx, |workbench, window, cx| {
+            let launch = crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: dir.to_path_buf(), ..Default::default() };
+            let id = workbench.add_terminal(launch, None, window, cx);
+            workbench.terminal_data(id, output.as_bytes(), window, cx);
+            id
+        });
+        cx.run_until_parked();
+        (workbench, id, cx)
+    }
+
+    fn click(workbench: &gpui::Entity<Workbench>, id: u32, column: usize, cx: &mut gpui::VisualTestContext) -> bool {
+        let opened = workbench.update_in(cx, |workbench, window, cx| workbench.open_terminal_link(id, 0, column, window, cx));
+        cx.run_until_parked();
+        opened
+    }
+
+    /// The target wins over a URL in the text, the hover names it, and the trusted domains prompt comes before the browser.
+    #[gpui::test]
+    fn an_osc_8_link_opens_its_target_and_not_its_text(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-osc-{}", std::process::id()));
+        let target = "https://example.com/group/project/-/merge_requests/6";
+        let (workbench, id, cx) = workbench_with_output(&dir, &format!("{} {}", osc(target, "!6"), osc(target, "https://example.org/")), cx);
+        for column in [0, 5] {
+            let hovered = workbench.read_with(cx, |workbench, _| workbench.terminal_link_at(id, 0, column)).expect("a link");
+            assert_eq!(hovered.link, TerminalLink::Osc(target.into()));
+            let text = workbench.read_with(cx, |workbench, _| workbench.terminal_link_hover_text(&hovered));
+            assert!(text.starts_with(&format!("[{}]({target}) (", escape_markdown(target))), "{text}");
+        }
+        assert!(click(&workbench, id, 0, cx));
+        assert_eq!(cx.opened_url(), None, "example.com is no trusted domain");
+        workbench.read_with(cx, |workbench, _| workbench.application_storage.lock().unwrap().set(crate::trusted_domains::STORAGE_KEY, json!(["https://example.com"]).to_string()));
+        assert!(click(&workbench, id, 0, cx));
+        assert_eq!(cx.opened_url().as_deref(), Some(target));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// terminalLinkManager.ts `linkHandler.activate`: another scheme asks, and "Allow" is kept in the setting.
+    #[gpui::test]
+    fn an_osc_8_link_with_another_scheme_asks_first(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-scheme-{}", std::process::id()));
+        let (workbench, id, cx) = workbench_with_output(&dir, &osc("ssh://example.com", "docs"), cx);
+        let prompt = |cx: &mut gpui::VisualTestContext| {
+            workbench.read_with(cx, |workbench, _| {
+                let item = workbench.notifications.model.items.first().expect("a prompt");
+                assert_eq!(item.message.raw, "Opening URIs can be insecure, do you want to allow opening links with the scheme ssh?");
+                assert_eq!(item.primary.iter().map(|action| action.label.as_str()).collect::<Vec<_>>(), ["Allow ssh"]);
+                item.key
+            })
+        };
+        assert!(click(&workbench, id, 0, cx));
+        let key = prompt(cx);
+        workbench.update_in(cx, |workbench, window, cx| workbench.close_notification(key, window, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None, "a closed prompt opens nothing");
+
+        assert!(click(&workbench, id, 0, cx));
+        let key = prompt(cx);
+        workbench.update_in(cx, |workbench, window, cx| workbench.run_notification_action(key, 0, window, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("ssh://example.com"));
+        let allowed = workbench.read_with(cx, |workbench, _| workbench.setting(ALLOWED_LINK_SCHEMES));
+        assert_eq!(allowed, json!(["file", "http", "https", "mailto", "vscode", "vscode-insiders", "ssh"]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The hover of one target does not stay over the cells of another.
+    #[gpui::test]
+    fn output_over_a_hovered_osc_8_link_drops_its_hover(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-stale-{}", std::process::id()));
+        let (workbench, id, cx) = workbench_with_output(&dir, &osc("https://example.com/a", "docs"), cx);
+        let hovered = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.terminal_view.hovered_link.clone().map(|hovered| hovered.link));
+        let output = |text: &str, cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, text.as_bytes(), window, cx));
+        workbench.update_in(cx, |workbench, window, cx| workbench.terminal_link_hover(id, 0, 1, Modifiers::default(), window, cx));
+        output("\r\nmore", cx);
+        assert_eq!(hovered(cx), Some(TerminalLink::Osc("https://example.com/a".into())));
+        output(&format!("\x1b[H{}", osc("https://example.com/b", "docs")), cx);
+        assert_eq!(hovered(cx), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The system opener starts applications, so a `file` target it would get only warns; `localhost` is this machine.
+    #[gpui::test]
+    fn an_osc_8_file_link_never_reaches_the_system(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-system-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("run.command"), "echo\n").unwrap();
+        let path = Uri::file(dir.join("run.command").to_str().unwrap()).path;
+        let output = format!("{} {}", osc("file://other.example/missing.app", "a"), osc(&format!("file://localhost{path}"), "b"));
+        let (workbench, id, cx) = workbench_with_output(&dir, &output, cx);
+        assert!(click(&workbench, id, 0, cx));
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.len()), 1);
+        assert!(click(&workbench, id, 2, cx));
+        assert!(workbench.update(cx, |workbench, _| workbench.editors.active_mut().is_some()));
+        assert_eq!(cx.opened_url(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// terminalLinkManager.ts `linkHandler.activate` throws without a scheme.
+    #[gpui::test]
+    fn an_osc_8_link_without_a_scheme_opens_nothing(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-no-scheme-{}", std::process::id()));
+        let (workbench, id, cx) = workbench_with_output(&dir, &osc("example.com", "docs"), cx);
+        assert!(click(&workbench, id, 0, cx));
+        assert_eq!(cx.opened_url(), None);
+        assert!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.is_empty()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// terminalLinkOpeners.ts `_openFileSchemeLink`: a file opens in an editor at the line of its suffix.
+    #[gpui::test]
+    fn an_osc_8_file_link_opens_an_editor(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a b.txt");
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let uri = format!("{}#2", Uri::file(file.to_str().unwrap()).to_string(false));
+        let (workbench, id, cx) = workbench_with_output(&dir, &osc(&uri, "notes"), cx);
+        assert!(click(&workbench, id, 0, cx));
+        assert_eq!(cx.opened_url(), None);
+        let line = workbench.update(cx, |workbench, _| workbench.editors.active_mut().expect("an editor").selections[0].head.line);
+        assert_eq!(line, 1, "the second line, from 0");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// window.test.ts `registerTerminalLinkProvider`: the hovered line goes to the host, the link it answers covers

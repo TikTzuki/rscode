@@ -952,6 +952,13 @@ impl Workbench {
         self.open_notification_link(href, window, cx);
     }
 
+    /// terminalLinkManager.ts `clearActiveLinkHover`: the terminal link's hover hides, another target's stays.
+    pub(super) fn leave_terminal_link_hover(&mut self, cx: &mut Context<Self>) {
+        if self.hovers.target.as_ref().is_some_and(|target| matches!(&target.id, ElementId::NamedInteger(name, _) if name == super::terminal_links::TERMINAL_LINK_HOVER)) {
+            self.leave_hover_target(cx);
+        }
+    }
+
     /// `.workbench-hover-pointer:after`: a 6px square turned 45 degrees, centered on the hover's edge, in the solid
     /// hover background (it sits outside `.monaco-hover`, which frosted glass makes transparent) with its two outer borders.
     pub(super) fn hover_pointer(&self, side: HoverPosition, origin: Point<f32>, size: Size<f32>, offset: f32) -> impl IntoElement {

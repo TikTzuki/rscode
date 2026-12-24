@@ -1274,6 +1274,7 @@ impl Workbench {
         } else {
             self.terminal_view.sync_output_timers.remove(&id);
         }
+        self.drop_stale_osc_link(id, cx);
         // xterm.js draws its own canvas: plain output changes the terminal alone. A task's output feeds its problem
         // matchers (Problems, the status bar), a command's start or end its decorations and the host, a
         // notification sequence a toast.
@@ -1289,6 +1290,7 @@ impl Workbench {
             let _ = workbench.update(cx, |workbench, cx| {
                 workbench.terminal_view.sync_output_timers.remove(&id);
                 if workbench.terminal_view.instance_mut(id).is_some_and(|instance| instance.term.release_render_hold()) {
+                    workbench.drop_stale_osc_link(id, cx);
                     workbench.notify_terminal_parts(id, cx);
                 }
             });
@@ -2777,6 +2779,7 @@ impl Workbench {
         if smooth {
             self.terminal_view.cancel_smooth_scroll(id);
         }
+        self.drop_stale_osc_link(id, cx);
         cx.notify();
     }
 
@@ -2799,6 +2802,7 @@ impl Workbench {
             }
             // A frame continues the same animation, unlike an immediate scroll command.
             instance.term.scroll_display(Scroll::Delta((applied - next) as i32));
+            self.drop_stale_osc_link(id, cx);
             self.notify_terminal_parts(id, cx);
             if !done && let Some(running) = self.terminal_view.smooth_scrolling.get_mut(&id) {
                 running.applied = next;

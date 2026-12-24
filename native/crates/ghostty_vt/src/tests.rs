@@ -50,6 +50,32 @@ fn the_viewport_rows_match_the_rows_read_one_cell_at_a_time() {
     assert_eq!(term.viewport_rows(), rows);
 }
 
+/// xterm.js AttributeData.ts `underlineStyle`: a cell of an OSC 8 link is always underlined with dashes.
+#[test]
+fn a_hyperlink_keeps_its_uri_and_a_dashed_underline() {
+    for end in ["\x07", "\x1b\\"] {
+        let mut term = term(12, 2);
+        term.advance(format!("a\x1b]8;id=1;https://example.com/6{end}\x1b[4m!界\x1b[0m\x1b]8;;{end}b").as_bytes());
+        let uri = |column| term.hyperlink(Point::new(Line(0), Column(column)));
+        assert_eq!([uri(0), uri(4), uri(5)], [None, None, None]);
+        for column in 1..=3 {
+            assert_eq!(uri(column).as_deref(), Some("https://example.com/6"), "column {column}");
+        }
+        let row = term.row(Line(0));
+        assert_eq!(row[Column(1)].flags, Flags::DASHED_UNDERLINE);
+        assert_eq!(row[Column(4)].flags, Flags::empty());
+        assert_eq!(term.viewport_rows()[0], row);
+    }
+}
+
+#[test]
+fn a_hyperlink_longer_than_the_first_buffer_is_read_whole() {
+    let mut term = term(10, 2);
+    let uri = format!("https://example.com/{}", "a".repeat(1000));
+    term.advance(format!("\x1b]8;;{uri}\x07x\x1b]8;;\x07").as_bytes());
+    assert_eq!(term.hyperlink(Point::default()), Some(uri));
+}
+
 #[test]
 fn a_variation_selector_stays_with_its_emoji() {
     let mut term = term(10, 2);
