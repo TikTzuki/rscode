@@ -182,27 +182,30 @@ impl Workbench {
     }
 
     /// The link at a viewport row and column, as the screen shows it. While DEC 2026 holds a frame, the terminal has the
-    /// cells of the next one: the hovered OSC 8 link stays, and only a row the program left alone gives a text link.
+    /// cells of the next one: the hovered OSC 8 link stays, and only a wrapped line the program left alone gives a text link.
     fn terminal_link_at(&self, id: u32, row: i32, column: usize) -> Option<HoveredLink> {
         let instance = self.terminal_view.instance(id)?;
         if !(0..instance.term.screen_lines() as i32).contains(&row) {
             return None;
         }
         let line = row - instance.term.display_offset() as i32;
-        let held = instance.term.held_row(row as usize);
-        if held.is_some()
+        let held = instance.term.held_row(row as usize).is_some();
+        if held
             && let Some(hovered) = self.terminal_view.hovered_link.as_ref().filter(|link| link.id == id && matches!(link.link, TerminalLink::Osc(_)))
             && hovered.cells.contains(&(row - self.terminal_view.hovered_link_offset, column))
         {
             return Some(hovered.clone());
         }
-        if held.is_some_and(|shown| *shown != instance.term.row(Line(line)) || instance.term.hyperlink(Point::new(Line(line), Column(column))).is_some()) {
+        if held && instance.term.hyperlink(Point::new(Line(line), Column(column))).is_some() {
             return None;
         }
         if let Some((uri, cells)) = osc_link_at(&instance.term, line, column) {
             return Some(HoveredLink { id, cells, link: TerminalLink::Osc(uri) });
         }
         let mut link_line = TerminalLinkLine::from_terminal(&instance.term, line);
+        if held && !link_line.is_shown(&instance.term) {
+            return None;
+        }
         let pointer = BufferCellPosition { x: column + 1, y: line + 1 };
         match self.terminal_view.extension_links.lines.get(&id) {
             // xterm waits for the extension provider before it takes a builtin link.
@@ -475,6 +478,13 @@ impl TerminalLinkLine {
         }
         let lines = (first..=last).map(|line| term.row(Line(line))).collect();
         Self::new(lines, cols, first)
+    }
+
+    /// Whether the frame DEC 2026 holds shows this same wrapped line, in its rows on the screen.
+    fn is_shown(&self, term: &ghostty_vt::Term) -> bool {
+        let held = |line: i32| usize::try_from(line + term.display_offset() as i32).ok().and_then(|row| term.held_row(row));
+        let starts_here = held(self.start_line - 1).is_none_or(|row| !row[Column(self.cols - 1)].flags.contains(Flags::WRAPLINE));
+        starts_here && (self.start_line..).zip(&self.lines).all(|(line, row)| held(line).is_none_or(|shown| shown == row))
     }
 
     fn get_buffer_range(&mut self, range: LinkRange) -> BufferRange {
@@ -1244,6 +1254,19 @@ mod tests {
         output("\x1b[?2026hmore", cx);
         assert!(click(&workbench, id, 1, cx), "the program did not touch this row");
         assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/text"));
+
+        // A wrapped link has its text in the rows around the clicked one too.
+        let columns = workbench.read_with(cx, |workbench, _| workbench.terminal_view.instance(id).unwrap().term.columns());
+        let url = format!("https://example.com/{}", "a".repeat(columns));
+        for (row, hidden) in [(0, "\x1b[2;1Hb"), (1, "\x1b[1;20H/b"), (1, "\x1b[1;1H\x1b[2K")] {
+            output(&format!("\x1b[?2026l\x1b[2J\x1b[H{url}"), cx);
+            let click = |cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.open_terminal_link(id, row, 1, window, cx));
+            assert!(click(cx));
+            output("\x1b[?2026h", cx);
+            assert!(click(cx), "nothing changed yet");
+            output(hidden, cx);
+            assert!(!click(cx), "row {row} after {hidden:?}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
