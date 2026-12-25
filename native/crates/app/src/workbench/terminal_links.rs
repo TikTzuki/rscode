@@ -86,6 +86,7 @@ impl Workbench {
     }
 
     pub(super) fn activate_terminal_link(&mut self, link: TerminalLink, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_view.opening_link = None;
         match link {
             TerminalLink::Url(url) => cx.open_url(&url),
             TerminalLink::Osc(uri) => self.activate_osc_link(uri, window, cx),
@@ -146,13 +147,14 @@ impl Workbench {
     }
 
     /// terminalLinkOpeners.ts `_openFileSchemeLink`: the `stat` waits off the main thread, as a stalled mount can hold it.
+    /// A link activated meanwhile cancels this one, which would open over it.
     fn open_osc_file_link(&mut self, text: String, local: Uri, window: &mut Window, cx: &mut Context<Self>) {
         let path = PathBuf::from(local.fs_path());
         let stat = files::unc::is_unc_access_allowed(&path).then(|| {
             let path = path.clone();
             cx.background_executor().spawn(async move { std::fs::metadata(path).ok() })
         });
-        cx.spawn_in(window, async move |workbench, cx| {
+        self.terminal_view.opening_link = Some(cx.spawn_in(window, async move |workbench, cx| {
             let stat = match stat {
                 Some(stat) => stat.await,
                 None => None,
@@ -176,17 +178,27 @@ impl Workbench {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
-    /// The link at a viewport row and column.
+    /// The link at a viewport row and column, as the screen shows it. While DEC 2026 holds a frame, the terminal has the
+    /// cells of the next one: the hovered OSC 8 link stays, and only a row the program left alone gives a text link.
     fn terminal_link_at(&self, id: u32, row: i32, column: usize) -> Option<HoveredLink> {
         let instance = self.terminal_view.instance(id)?;
         if !(0..instance.term.screen_lines() as i32).contains(&row) {
             return None;
         }
         let line = row - instance.term.display_offset() as i32;
+        let held = instance.term.held_row(row as usize);
+        if held.is_some()
+            && let Some(hovered) = self.terminal_view.hovered_link.as_ref().filter(|link| link.id == id && matches!(link.link, TerminalLink::Osc(_)))
+            && hovered.cells.contains(&(row - self.terminal_view.hovered_link_offset, column))
+        {
+            return Some(hovered.clone());
+        }
+        if held.is_some_and(|shown| *shown != instance.term.row(Line(line)) || instance.term.hyperlink(Point::new(Line(line), Column(column))).is_some()) {
+            return None;
+        }
         if let Some((uri, cells)) = osc_link_at(&instance.term, line, column) {
             return Some(HoveredLink { id, cells, link: TerminalLink::Osc(uri) });
         }
@@ -246,6 +258,10 @@ impl Workbench {
                 let extension_links = &mut workbench.terminal_view.extension_links;
                 let Some(entry) = extension_links.lines.get_mut(&id).filter(|(asked, _)| *asked == line_text) else { return };
                 entry.1 = Some(links);
+                // An OSC 8 link comes before the links of the extensions.
+                if matches!(&workbench.terminal_view.hovered_link, Some(HoveredLink { link: TerminalLink::Osc(_), .. })) {
+                    return;
+                }
                 if let Some((id, row, column)) = extension_links.pointer {
                     workbench.terminal_view.hovered_link = None;
                     workbench.show_terminal_link_hover(id, row, column, window, cx);
@@ -270,6 +286,11 @@ impl Workbench {
             self.terminal_view.hovered_link.as_mut().expect("checked above").cells = now;
             return;
         }
+        self.clear_terminal_link_hover(cx);
+    }
+
+    /// `clearActiveLinkHover`: the underline and the hover go at once.
+    pub(super) fn clear_terminal_link_hover(&mut self, cx: &mut Context<Self>) {
         self.terminal_view.hovered_link = None;
         self.dispose_terminal_link_hover(cx);
         cx.notify();
@@ -1164,6 +1185,94 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The last click wins: a file the disk is slow to answer for does not open over the link clicked after it.
+    #[gpui::test]
+    fn a_later_click_cancels_an_osc_8_file_link_that_waits_for_the_disk(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-later-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = |name: &str| {
+            std::fs::write(dir.join(name), "text\n").unwrap();
+            Uri::file(dir.join(name).to_str().unwrap()).to_string(false)
+        };
+        let output = format!("{} {} https://example.com/", osc(&uri("a.txt"), "a"), osc(&uri("b.txt"), "b"));
+        let (workbench, id, cx) = workbench_with_output(&dir, &output, cx);
+        let click_twice = |first: usize, second: usize, cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| {
+                assert!(workbench.open_terminal_link(id, 0, first, window, cx));
+                assert!(workbench.open_terminal_link(id, 0, second, window, cx));
+            });
+            cx.run_until_parked();
+            workbench.read_with(cx, |workbench, _| ["a.txt", "b.txt"].map(|name| workbench.editors.find("file", &dir.join(name)).is_some()))
+        };
+        assert_eq!(click_twice(0, 4, cx), [false, false], "a link in the text");
+        assert_eq!(click_twice(0, 2, cx), [false, true], "another OSC 8 link");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// DEC 2026 keeps the last frame on the screen while the program writes the next: a click opens what the screen
+    /// and the hover show, never a target of the frame that is still hidden.
+    #[gpui::test]
+    fn a_held_frame_keeps_its_links(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-held-{}", std::process::id()));
+        let (workbench, id, cx) = workbench_with_output(&dir, &osc("https://example.com/a", "docs"), cx);
+        workbench.read_with(cx, |workbench, _| workbench.application_storage.lock().unwrap().set(crate::trusted_domains::STORAGE_KEY, json!(["https://example.com"]).to_string()));
+        let link = |target: &str| Some(TerminalLink::Osc(target.into()));
+        let output = |text: &str, cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, text.as_bytes(), window, cx));
+        let hover = |column: usize, cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| {
+                paint_pane(workbench, id);
+                workbench.terminal_link_hover(id, 0, column, Modifiers::default(), window, cx);
+                workbench.terminal_view.hovered_link.clone().map(|hovered| hovered.link)
+            })
+        };
+        assert_eq!(hover(1, cx), link("https://example.com/a"));
+        output(&format!("\x1b[?2026h\x1b[H{} https://example.com/text", osc("https://example.com/b", "docs and more")), cx);
+        assert_eq!(hover(2, cx), link("https://example.com/a"), "the pointer moved inside the shown link");
+        assert!(click(&workbench, id, 1, cx));
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/a"));
+
+        assert_eq!(hover(8, cx), None, "the hidden link is wider");
+        assert!(!click(&workbench, id, 8, cx));
+        assert!(!click(&workbench, id, 1, cx), "no hover says what this would open");
+        assert!(!click(&workbench, id, 20, cx), "a hidden link in the text");
+
+        output("\x1b[?2026l", cx);
+        assert!(click(&workbench, id, 1, cx));
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/b"));
+
+        output("\x1b[2J\x1b[Hhttps://example.com/text\r\n", cx);
+        output("\x1b[?2026hmore", cx);
+        assert!(click(&workbench, id, 1, cx), "the program did not touch this row");
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/text"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// terminalLinkManager.ts `clearActiveLinkHover`: a resize moves the rows, also when it ends a held frame.
+    #[gpui::test]
+    fn a_resize_drops_the_link_hover(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-resize-{}", std::process::id()));
+        let target = "https://example.com/a";
+        let (workbench, id, cx) = workbench_with_output(&dir, &osc(target, "docs"), cx);
+        cx.simulate_resize(size(px(1024.), px(768.)));
+        workbench.update_in(cx, |workbench, window, cx| workbench.show_terminal_tab(window, cx));
+        cx.run_until_parked();
+        for (width, output) in [(900., String::new()), (800., format!("\x1b[?2026h\x1b[H{}", osc("https://example.com/b", "docs")))] {
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.terminal_link_hover(id, 0, 1, Modifiers::default(), window, cx);
+                workbench.hover_modifiers_changed(true, cx);
+                workbench.terminal_data(id, output.as_bytes(), window, cx);
+            });
+            assert!(hovered_cells(&workbench, cx).1);
+            let columns = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.terminal_view.instance(id).unwrap().term.columns());
+            let before = columns(cx);
+            cx.simulate_resize(size(px(width), px(768.)));
+            cx.run_until_parked();
+            assert_ne!(columns(cx), before);
+            assert_eq!(hovered_cells(&workbench, cx), (None, false));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The system opener starts applications, so a `file` target it would get only warns; `localhost` is this machine.
     #[gpui::test]
     fn an_osc_8_file_link_never_reaches_the_system(cx: &mut gpui::TestAppContext) {
@@ -1261,5 +1370,17 @@ mod tests {
         assert!(workbench.update_in(cx, |workbench, window, cx| workbench.open_terminal_link(id, 0, 7, window, cx)));
         let activated = messages.try_iter().find(|message| message.method == "$activateLink").expect("activated");
         assert_eq!(activated.args, [json!(id), json!(3)]);
+
+        // An answer that arrives while DEC 2026 holds the frame leaves the hover of the OSC 8 link on the screen.
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.terminal_data(id, format!("\x1b[2J\x1b[H{}", osc("https://example.com/a", "docs")).as_bytes(), window, cx);
+            workbench.terminal_link_hover(id, 0, 1, Modifiers::default(), window, cx);
+            workbench.terminal_data(id, b"\x1b[?2026h\x1b[2J", window, cx);
+        });
+        let asked = messages.try_iter().find(|message| message.method == "$provideLinks").expect("asked the host");
+        let _ = asked.reply.expect("a call").send(Ok(json!([])));
+        cx.run_until_parked();
+        let hovered = workbench.read_with(cx, |workbench, _| workbench.terminal_view.hovered_link.clone()).expect("the OSC 8 link");
+        assert_eq!(hovered.link, TerminalLink::Osc("https://example.com/a".into()));
     }
 }

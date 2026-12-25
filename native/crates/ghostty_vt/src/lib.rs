@@ -559,6 +559,11 @@ impl Term {
         matches_viewport.then_some(held)
     }
 
+    /// The viewport row the screen shows in place of the live one, while DEC 2026 synchronized output holds it.
+    pub fn held_row(&self, row: usize) -> Option<&Row> {
+        self.held_frame_for_viewport()?.rows.get(row)
+    }
+
     /// Applies changed options: the scrollback limit, the word separators and the default cursor.
     pub fn set_options(&mut self, config: Config) {
         if config != self.config {

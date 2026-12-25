@@ -251,10 +251,12 @@ fn synchronized_output_release_scrollback_resize_and_reset() {
     assert!(term.is_render_held());
     assert_eq!(viewport_text(&term, 0), "line1");
     assert_eq!(viewport_text(&term, 1), "line2");
+    assert_eq!(term.held_row(0), Some(&term.viewport_rows()[0]));
 
     // Scrolling into scrollback while held reads the scrolled viewport, and returning restores the held frame.
     term.scroll_display(Scroll::Delta(1));
     assert_eq!(viewport_text(&term, 0), "line0");
+    assert_eq!(term.held_row(0), None);
     term.scroll_display(Scroll::Bottom);
     assert_eq!(viewport_text(&term, 0), "line1");
 

@@ -154,6 +154,8 @@ pub struct TerminalView {
     /// The link whose hover shows: a click on the hover's link activates it (terminalLinkManager.ts `_showHover`).
     pub(super) link_in_hover: Option<super::terminal_links::TerminalLink>,
     pub(super) link_modifier: bool,
+    /// The OSC 8 file link that waits for the disk; the next activated link cancels it.
+    pub(super) opening_link: Option<gpui::Task<()>>,
     pub(super) extension_links: super::terminal_links::ExtensionLinks,
     /// The instances whose initial hint a key or a click dismissed for good.
     pub(super) initial_hint_dismissed: std::collections::HashSet<u32>,
@@ -308,6 +310,7 @@ impl TerminalView {
             hovered_link_offset: 0,
             link_in_hover: None,
             link_modifier: false,
+            opening_link: None,
             extension_links: Default::default(),
             initial_hint_dismissed: Default::default(),
             more_actions_bounds: Default::default(),
@@ -2413,6 +2416,11 @@ impl Workbench {
         });
         if resized {
             self.terminal_view.sync_output_timers.remove(&id);
+            // A notify inside the draw schedules no frame, so the hover goes after it.
+            if self.terminal_view.hovered_link.as_ref().is_some_and(|link| link.id == id) {
+                let workbench = cx.weak_entity();
+                cx.defer(move |cx| _ = workbench.update(cx, |workbench, cx| workbench.clear_terminal_link_hover(cx)));
+            }
             if !detached {
                 self.terminal_resized(id);
                 self.show_resize_overlay(id, cx);
