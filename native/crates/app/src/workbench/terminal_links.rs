@@ -87,6 +87,7 @@ impl Workbench {
 
     pub(super) fn activate_terminal_link(&mut self, link: TerminalLink, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_view.opening_link = None;
+        self.terminal_view.link_activations += 1;
         match link {
             TerminalLink::Url(url) => cx.open_url(&url),
             TerminalLink::Osc(uri) => self.activate_osc_link(uri, window, cx),
@@ -112,6 +113,7 @@ impl Workbench {
         let message = crate::nls::localize_args("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#scheme", "Opening URIs can be insecure, do you want to allow opening links with the scheme {0}?", &[&scheme]);
         let allow = crate::nls::localize_args("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#allow", "Allow {0}", &[&scheme]);
         let answer = self.prompt_notification(Severity::Warning, message, &[&allow]);
+        let activation = self.terminal_view.link_activations;
         cx.notify();
         cx.spawn_in(window, async move |workbench, cx| {
             if answer.await != Ok(Ok(json!(0))) {
@@ -121,7 +123,10 @@ impl Workbench {
                 let mut allowed = workbench.setting(ALLOWED_LINK_SCHEMES).as_array().cloned().unwrap_or_default();
                 allowed.push(json!(scheme));
                 workbench.update_setting(ALLOWED_LINK_SCHEMES, Value::Array(allowed));
-                workbench.open_osc_link(uri, window, cx);
+                // The last click wins: a link activated while the prompt waited is not opened over.
+                if workbench.terminal_view.link_activations == activation {
+                    workbench.open_osc_link(uri, window, cx);
+                }
             });
         })
         .detach();
@@ -139,7 +144,7 @@ impl Workbench {
             }
         };
         if uri.scheme == "file" {
-            let local = Uri { authority: if uri.authority == "localhost" { String::new() } else { uri.authority.clone() }, ..uri };
+            let local = Uri { authority: if uri.authority.eq_ignore_ascii_case("localhost") { String::new() } else { uri.authority.clone() }, ..uri };
             return self.open_osc_file_link(text, local, window, cx);
         }
         let options = OpenOptions { open_external: true, contributed_openers: ContributedOpeners::Any, ..OpenOptions::default() };
@@ -189,14 +194,16 @@ impl Workbench {
             return None;
         }
         let line = row - instance.term.display_offset() as i32;
-        let held = instance.term.held_row(row as usize).is_some();
+        let held_row = instance.term.held_row(row as usize);
+        let held = held_row.is_some();
         if held
             && let Some(hovered) = self.terminal_view.hovered_link.as_ref().filter(|link| link.id == id && matches!(link.link, TerminalLink::Osc(_)))
             && hovered.cells.contains(&(row - self.terminal_view.hovered_link_offset, column))
         {
             return Some(hovered.clone());
         }
-        if held && instance.term.hyperlink(Point::new(Line(line), Column(column))).is_some() {
+        // The pointer's row first: it is one row, the wrapped line below can reach over the whole scrollback.
+        if held_row.is_some_and(|shown| *shown != instance.term.row(Line(line)) || instance.term.hyperlink(Point::new(Line(line), Column(column))).is_some()) {
             return None;
         }
         if let Some((uri, cells)) = osc_link_at(&instance.term, line, column) {
@@ -1219,6 +1226,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The last click wins over a scheme prompt too. A second prompt with the same text replaces the first, which then
+    /// answers nothing; but a link clicked once the scheme is allowed another way (Settings) asks nothing, and "Allow" on
+    /// the earlier prompt keeps the scheme without opening over it.
+    #[gpui::test]
+    fn a_scheme_allowed_late_does_not_open_over_a_later_click(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("terminal-links-late-allow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = |name: &str| {
+            std::fs::write(dir.join(name), "text\n").unwrap();
+            Uri::file(dir.join(name).to_str().unwrap()).to_string(false)
+        };
+        let output = format!("{} {}", osc(&uri("a.txt"), "a"), osc(&uri("b.txt"), "b"));
+        let (workbench, id, cx) = workbench_with_output(&dir, &output, cx);
+        let set_allowed = |allowed: Value, cx: &mut gpui::VisualTestContext| workbench.update(cx, |workbench, _| workbench.update_setting(ALLOWED_LINK_SCHEMES, allowed));
+        set_allowed(json!(["https"]), cx);
+        assert!(click(&workbench, id, 0, cx));
+        let key = workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.first().expect("a prompt").key);
+        set_allowed(json!(["https", "file"]), cx);
+        // b waits for the disk when a's "Allow" comes.
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert!(workbench.open_terminal_link(id, 0, 2, window, cx));
+            workbench.run_notification_action(key, 0, window, cx);
+        });
+        cx.run_until_parked();
+        let opened = workbench.read_with(cx, |workbench, _| ["a.txt", "b.txt"].map(|name| workbench.editors.find("file", &dir.join(name)).is_some()));
+        assert_eq!(opened, [false, true]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// DEC 2026 keeps the last frame on the screen while the program writes the next: a click opens what the screen
     /// and the hover show, never a target of the frame that is still hidden.
     #[gpui::test]
@@ -1296,19 +1332,26 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The system opener starts applications, so a `file` target it would get only warns; `localhost` is this machine.
+    /// The system opener starts applications, so a `file` target it would get only warns; `localhost`, in any case
+    /// (RFC 3986 3.2.2), is this machine.
     #[gpui::test]
     fn an_osc_8_file_link_never_reaches_the_system(cx: &mut gpui::TestAppContext) {
         let dir = std::env::temp_dir().join(format!("terminal-links-system-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("run.command"), "echo\n").unwrap();
-        let path = Uri::file(dir.join("run.command").to_str().unwrap()).path;
-        let output = format!("{} {}", osc("file://other.example/missing.app", "a"), osc(&format!("file://localhost{path}"), "b"));
+        let path = |name: &str| {
+            std::fs::write(dir.join(name), "echo\n").unwrap();
+            Uri::file(dir.join(name).to_str().unwrap()).path
+        };
+        let (lower, upper) = (path("run.command"), path("other.command"));
+        let output = format!("{} {} {}", osc("file://other.example/missing.app", "a"), osc(&format!("file://localhost{lower}"), "b"), osc(&format!("file://LocalHost{upper}"), "c"));
         let (workbench, id, cx) = workbench_with_output(&dir, &output, cx);
         assert!(click(&workbench, id, 0, cx));
         assert_eq!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.len()), 1);
-        assert!(click(&workbench, id, 2, cx));
-        assert!(workbench.update(cx, |workbench, _| workbench.editors.active_mut().is_some()));
+        for (column, name) in [(2, "run.command"), (4, "other.command")] {
+            assert!(click(&workbench, id, column, cx));
+            assert!(workbench.read_with(cx, |workbench, _| workbench.editors.find("file", &dir.join(name)).is_some()), "{name}");
+        }
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.len()), 1);
         assert_eq!(cx.opened_url(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }

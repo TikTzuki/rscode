@@ -156,6 +156,8 @@ pub struct TerminalView {
     pub(super) link_modifier: bool,
     /// The OSC 8 file link that waits for the disk; the next activated link cancels it.
     pub(super) opening_link: Option<gpui::Task<()>>,
+    /// Counts activated links, so a scheme prompt answered late does not open over a link clicked after it.
+    pub(super) link_activations: u64,
     pub(super) extension_links: super::terminal_links::ExtensionLinks,
     /// The instances whose initial hint a key or a click dismissed for good.
     pub(super) initial_hint_dismissed: std::collections::HashSet<u32>,
@@ -311,6 +313,7 @@ impl TerminalView {
             link_in_hover: None,
             link_modifier: false,
             opening_link: None,
+            link_activations: 0,
             extension_links: Default::default(),
             initial_hint_dismissed: Default::default(),
             more_actions_bounds: Default::default(),
